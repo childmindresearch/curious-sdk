@@ -22,6 +22,20 @@ async fn read_page() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+For a complete Rust export, use the high-level method instead of manually paging:
+
+```rust,no_run
+# use curious_sdk::{Client, Uuid};
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+# let client = Client::new("https://api-v2.gettingcurious.com", None)?;
+# let applet = client.get_applet(Uuid::nil()).await?;
+let password = std::env::var("CURIOUS_APPLET_PASSWORD")?;
+let data = client.export_all_applet_data(&applet, None, &password).await?;
+assert_eq!(data.answers().len(), data.outcomes().len());
+# Ok(())
+# }
+```
+
 ## Python
 
 Build a wheel with `uv build --wheel` from the repo root (or `maturin build --locked`) and install it in a Python 3.11+ environment.
@@ -49,10 +63,10 @@ Both bindings also offer JSON login. It returns a new authenticated client or an
 
 ## Paging, retries, and decryption
 
-- The default page size is 50. You can request more, but larger pages are more likely to hit Curious gateway timeouts. Try smaller pages if timeouts persist. The SDK reads one page at a time; it does not infer an end-of-export rule.
+- The default page size is 50. `export_applet_data` reads one page; larger pages are allowed but may cause gateway timeouts. Rust `export_all_applet_data` fetches pages sequentially with the fixed default size, stopping on the first page with fewer than 50 answers. An exact multiple needs an extra empty request. Server-side changes during pagination can affect completeness; no snapshot is guaranteed. The complete result is held in memory.
 - An export retries reported non-200 statuses with jittered backoff and up to three total attempts. The same page and filters are sent each time. Transport and decoded-shape errors are not retried. Redirects are not followed. With the current generated client, an unreadable or oversized response body can mask its status; such a response is not retried. The generated client has an 8 MiB buffered-body limit.
-- Returned pages contain decoded data, not HTTP headers or original body bytes. When the generated typed decoder succeeds it can discard unknown fields and normalize some values, such as timestamps. This does not provide lossless CTK handoff. Python accessors return independent decoded copies; non-integer JSON numbers are exposed as `decimal.Decimal`.
-- A field that fails decryption retains its original value. Consult per-field outcomes rather than treating every returned string as plaintext. Successful legacy AES-CBC decryption does not authenticate the plaintext. Only compose metadata and exports obtained from the same trusted Curious origin and applet. Use trusted data: Python bounds active jobs, not the CPU cost of an individual job.
+- Returned data contains decoded JSON, not HTTP headers or original body bytes. Rust `export_all_applet_data` bypasses the generated typed decoder, preserving unknown answer/activity fields and timestamp strings; decryption replaces only successfully decrypted answer/event fields. Activities from every page, including duplicates and the terminal page, are retained for consumer conflict detection. In contrast, `export_applet_data` and Python exports can discard unknown fields and normalize timestamps when typed decoding succeeds; they do not provide lossless CTK handoff. Python accessors return independent decoded copies; non-integer JSON numbers are exposed as `decimal.Decimal`.
+- A field that fails decryption retains its original value. Consult per-field outcomes rather than treating every returned string as plaintext. Successful legacy AES-CBC decryption does not authenticate the plaintext. Only compose metadata and exports obtained from the same trusted Curious origin and applet. The Rust high-level method runs decryption on Tokio's blocking pool; use trusted data because individual job CPU cost is not bounded. Python bounds active jobs, not the CPU cost of an individual job.
 
 ## Development
 

@@ -1,11 +1,13 @@
 use std::{fmt, future::Future, time::Duration};
 
 use chrono::NaiveDate;
+use futures_util::StreamExt;
 use rand::RngExt;
 use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
+use crate::decryption::{DecryptedData, decrypt, encrypted_data};
 use crate::generated::{self, ApiOpError, HttpClient, HttpError};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
@@ -42,6 +44,8 @@ pub enum Error {
     MismatchedApplet,
     #[error("invalid applet encryption modulus")]
     InvalidModulus,
+    #[error("decryption worker failed")]
+    DecryptionWorker,
 }
 
 /// Page selection. Defaults to 50 items. Larger pages are allowed but are more
@@ -79,6 +83,9 @@ pub struct Client {
     origin: String,
     anonymous: HttpClient,
     reads: HttpClient,
+    raw_reads: reqwest::Client,
+    bearer_token: Option<String>,
+    prefer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,8 +237,8 @@ impl Client {
             builder = builder.no_proxy();
         }
         let transport = builder.build().map_err(|_| Error::Transport)?;
-        let mut anonymous =
-            HttpClient::with_client_and_config(transport, false).with_base_url(origin.clone());
+        let mut anonymous = HttpClient::with_client_and_config(transport.clone(), false)
+            .with_base_url(origin.clone());
         if let Some(prefer) = prefer {
             anonymous = anonymous.with_header("Prefer", prefer);
         }
@@ -240,6 +247,9 @@ impl Client {
             origin,
             anonymous,
             reads,
+            raw_reads: transport,
+            bearer_token: bearer_token.map(str::to_owned),
+            prefer: prefer.map(str::to_owned),
         })
     }
 
@@ -289,6 +299,7 @@ impl Client {
                 .ok_or(Error::ResponseShape)?;
             return Ok(Login::Authenticated(Self {
                 reads: with_token(&self.anonymous, Some(access))?,
+                bearer_token: Some(access.to_owned()),
                 ..self.clone()
             }));
         }
@@ -431,6 +442,103 @@ impl Client {
         )
         .await?;
         export_page(&self.origin, id, result)
+    }
+
+    /// Fetch all answer pages in order and decrypt them locally.
+    ///
+    /// Uses sequential pages of [`DEFAULT_PAGE_SIZE`], stopping at the first short
+    /// page; an exact multiple requires an additional empty request. Activities
+    /// are retained from every page, including duplicates and the final page.
+    /// Export JSON fields are preserved without generated-model normalization,
+    /// except for decrypted answer and event fields. Check `outcomes()` for
+    /// individual field failures. The full export is held in memory.
+    pub async fn export_all_applet_data(
+        &self,
+        applet: &Applet,
+        from_date: Option<NaiveDate>,
+        password: &str,
+    ) -> Result<DecryptedData, Error> {
+        if self.origin != applet.origin {
+            return Err(Error::MismatchedApplet);
+        }
+        let mut combined = ExportPage {
+            origin: self.origin.clone(),
+            applet_id: applet.id,
+            answers: Vec::new(),
+            activities: Vec::new(),
+        };
+        // Validate encryption metadata before making any network requests.
+        encrypted_data(combined.clone(), applet)?;
+        let mut page = 1_i64;
+        loop {
+            let mut current = retry_export(
+                || self.raw_export_page(applet.id, from_date, page),
+                |delay| tokio::time::sleep(delay),
+                |low, high| rand::rng().random_range(low..=high),
+            )
+            .await?;
+            let short = current.answers.len() < DEFAULT_PAGE_SIZE as usize;
+            combined.answers.append(&mut current.answers);
+            combined.activities.append(&mut current.activities);
+            if short {
+                break;
+            }
+            page = page.checked_add(1).ok_or(Error::InvalidPaging)?;
+        }
+        let data = encrypted_data(combined, applet)?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || decrypt(&password, &data))
+            .await
+            .map_err(|_| Error::DecryptionWorker)
+    }
+
+    async fn raw_export_page(
+        &self,
+        id: Uuid,
+        from_date: Option<NaiveDate>,
+        page: i64,
+    ) -> Result<ExportPage, Error> {
+        let mut request = self
+            .raw_reads
+            .get(format!("{}/answers/applet/{id}/data", self.origin))
+            .query(&[
+                ("page", page.to_string()),
+                ("limit", DEFAULT_PAGE_SIZE.to_string()),
+            ])
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(date) = from_date {
+            request = request.query(&[("fromDate", date.format("%Y-%m-%d").to_string())]);
+        }
+        if let Some(token) = &self.bearer_token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(prefer) = &self.prefer {
+            request = request.header("Prefer", prefer);
+        }
+        let response = request.send().await.map_err(|_| Error::Transport)?;
+        let status = response.status().as_u16();
+        let limit = generated::DEFAULT_MAX_RESPONSE_BODY_BYTES;
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Error::Transport)?;
+            if body
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|len| len > limit)
+            {
+                return Err(Error::ResponseTooLarge { limit });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if status != 200 {
+            return Err(Error::HttpStatus {
+                status,
+                attempts: 1,
+            });
+        }
+        let value = serde_json::from_slice(&body).map_err(|_| Error::ResponseShape)?;
+        export_page(&self.origin, id, value)
     }
 }
 
@@ -719,5 +827,219 @@ mod tests {
         let page = export_page("https://example.invalid", Uuid::nil(), result).unwrap();
         assert!(page.answers().is_empty());
         assert_eq!(page.activities(), [json!({"version": 7})]);
+    }
+
+    fn export_server(responses: Vec<(u16, Value)>) -> (Client, thread::JoinHandle<Vec<String>>) {
+        export_bytes_server(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, body.to_string().into_bytes()))
+                .collect(),
+        )
+    }
+
+    fn export_bytes_server(
+        responses: Vec<(u16, Vec<u8>)>,
+    ) -> (Client, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "request timed out");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let size = stream.read(&mut buffer).unwrap();
+                    assert_ne!(size, 0);
+                    request.extend_from_slice(&buffer[..size]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            requests
+        });
+        (
+            Client::for_mock(&format!("http://{address}"), Some("fixture-token"), None).unwrap(),
+            server,
+        )
+    }
+
+    fn export_fixture(count: usize, offset: usize, activity_version: usize) -> Value {
+        let answers: Vec<_> = (offset..offset + count)
+            .map(|index| {
+                json!({
+                    "id": "00000000-0000-4000-8000-000000000003",
+                    "submitId": "00000000-0000-4000-8000-000000000004",
+                    "version": "1", "appletHistoryId": "fixture-history",
+                    "createdAt": "2026-01-01T01:02:03+01:00",
+                    "userPublicKey": "[5]",
+                    "answer": "00000000000000000000000000000000:614c0af56f96d3a6ec6162818b890cef",
+                    "unknownAnswer": {"index": index, "large": 9007199254740993_u64}
+                })
+            })
+            .collect();
+        json!({"result": {"answers": answers, "activities": [{
+            "id": "00000000-0000-4000-8000-000000000005",
+            "createdAt": "2026-01-01T01:02:03+01:00", "idVersion": "v1", "name": "fixture",
+            "unknownActivity": activity_version
+        }]}})
+    }
+
+    fn fixture_applet(client: &Client) -> Applet {
+        client
+            .applet(
+                json!({"id": Uuid::nil().to_string(), "displayName": "fixture",
+                "encryption": {"prime": "[1,1]", "accountId": "fixture-account"}}),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exports_decrypted_pages_losslessly_in_order_with_duplicate_activities() {
+        let first = export_fixture(50, 0, 1);
+        // This fixture must exercise the formerly lossy successful typed decode.
+        serde_json::from_value::<generated::ResponsePublicAnswerExport>(first.clone()).unwrap();
+        let (client, server) = export_server(vec![(200, first), (200, export_fixture(1, 50, 2))]);
+        let applet = fixture_applet(&client);
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let result = client
+            .export_all_applet_data(&applet, Some(date), "fixture-password")
+            .await
+            .unwrap();
+        assert_eq!(result.answers().len(), 51);
+        for (index, answer) in result.answers().iter().enumerate() {
+            assert_eq!(answer["unknownAnswer"]["index"], index);
+            assert_eq!(answer["unknownAnswer"]["large"], 9007199254740993_u64);
+            assert_eq!(answer["createdAt"], "2026-01-01T01:02:03+01:00");
+            assert_eq!(answer["answer"], json!([null, 7]));
+        }
+        assert_eq!(result.outcomes().len(), 51);
+        assert_eq!(result.activities().len(), 2);
+        assert_eq!(result.activities()[0]["unknownActivity"], 1);
+        assert_eq!(result.activities()[1]["unknownActivity"], 2);
+        assert_eq!(
+            result.activities()[0]["createdAt"],
+            "2026-01-01T01:02:03+01:00"
+        );
+        let requests = server.join().unwrap();
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.lines().next().unwrap(),
+                format!(
+                    "GET /answers/applet/{}/data?page={}&limit=50&fromDate=2026-01-02 HTTP/1.1",
+                    Uuid::nil(),
+                    index + 1
+                )
+            );
+            assert!(
+                request
+                    .to_lowercase()
+                    .contains("authorization: bearer fixture-token\r\n")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_multiple_fetches_empty_page_and_preserves_its_activities() {
+        let (client, server) = export_server(vec![
+            (200, export_fixture(50, 0, 1)),
+            (200, export_fixture(0, 50, 2)),
+        ]);
+        let result = client
+            .export_all_applet_data(&fixture_applet(&client), None, "fixture-password")
+            .await
+            .unwrap();
+        assert_eq!(result.answers().len(), 50);
+        assert_eq!(result.activities().len(), 2);
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with(&format!(
+            "GET /answers/applet/{}/data?page=2&limit=50 ",
+            Uuid::nil()
+        )));
+    }
+
+    #[tokio::test]
+    async fn retries_only_the_failed_page_and_rejects_bad_shapes() {
+        let (client, server) = export_server(vec![
+            (200, export_fixture(50, 0, 1)),
+            (503, json!({})),
+            (200, export_fixture(1, 50, 2)),
+        ]);
+        let result = client
+            .export_all_applet_data(&fixture_applet(&client), None, "fixture-password")
+            .await
+            .unwrap();
+        assert_eq!(result.answers().len(), 51);
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1].lines().next(), requests[2].lines().next());
+
+        let (client, server) = export_server(vec![(200, json!({"result": {"answers": []}}))]);
+        assert_eq!(
+            client
+                .export_all_applet_data(&fixture_applet(&client), None, "fixture-password")
+                .await
+                .unwrap_err(),
+            Error::ResponseShape
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_applet_from_another_origin_before_requesting() {
+        let client = Client::for_mock("http://127.0.0.1:12345", None, None).unwrap();
+        let other = Client::for_mock("http://127.0.0.1:12346", None, None).unwrap();
+        assert_eq!(
+            client
+                .export_all_applet_data(&fixture_applet(&other), None, "fixture-password")
+                .await
+                .unwrap_err(),
+            Error::MismatchedApplet
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_export_and_invalid_encoding_are_handled() {
+        let (client, server) = export_server(vec![(200, export_fixture(0, 0, 1))]);
+        let result = client
+            .export_all_applet_data(&fixture_applet(&client), None, "fixture-password")
+            .await
+            .unwrap();
+        assert!(result.answers().is_empty());
+        assert!(result.outcomes().is_empty());
+        assert_eq!(result.activities().len(), 1);
+        server.join().unwrap();
+
+        let body =
+            b"{\"result\":{\"answers\":[],\"activities\":[{\"unknown\":\"\xff\"}]}}".to_vec();
+        let (client, server) = export_bytes_server(vec![(200, body)]);
+        assert_eq!(
+            client
+                .export_all_applet_data(&fixture_applet(&client), None, "fixture-password")
+                .await
+                .unwrap_err(),
+            Error::ResponseShape
+        );
+        server.join().unwrap();
     }
 }
