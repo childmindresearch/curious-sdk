@@ -22,3 +22,7 @@ mock-sdk:
 # Run the Rust SDK integration tests against the running Prism mock.
 test-mock:
     cargo test --test mock_api -- --ignored
+
+# Set the Rust and Python release version and refresh both Cargo lockfiles.
+bump-version version:
+    python3 scripts/bump_version.py -- {{quote(version)}}

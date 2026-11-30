@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "curious-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "bytes",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "curious-sdk-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "curious-sdk",
  "pyo3",

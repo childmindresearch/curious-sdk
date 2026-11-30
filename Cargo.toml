@@ -1,6 +1,6 @@
 [package]
 name = "curious-sdk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 include = ["/src/**/*.rs", "/tests/**/*.rs", "/README.md"]
 
